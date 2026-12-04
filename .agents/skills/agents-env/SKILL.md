@@ -98,7 +98,9 @@ purpose — command substitution routes the value through the shell line into yo
 context, so `get` returns only metadata in agent mode (key name + length), never
 the value. To actually use a secret, let `run` carry it into the child instead.
 `get --value` (humans only) prints just a value for shell wrappers; it is refused
-in agent mode, so never reach for it.
+in agent mode, so never reach for it. Likewise `run --idle-flush` (a human-only
+relaxation of masking for terminal programs) is refused for agents; `run --pty`
+is allowed and keeps masking strict.
 
 Masking only rewrites the **output** stream (child → you); it never touches the
 **input** the program receives. So the program gets the real value and works
