@@ -64,10 +64,16 @@ enum Cmd {
         #[command(subcommand)]
         command: ConfigCommand,
     },
-    /// Look up keys by pattern (case-insensitive substring on key names)
+    /// Look up keys by pattern (case-insensitive substring on key names), or
+    /// pick exactly one entry with a KEY@tag selector
     Get {
+        /// Substring of a key name, or a KEY@tag selector (exact key, tag substring)
         #[arg(value_name = "PATTERN")]
         pattern: String,
+        /// Print only the selected value (humans only; refused in agent mode).
+        /// Needs a selector that matches exactly one entry, e.g. KEY or KEY@tag.
+        #[arg(long)]
+        value: bool,
     },
     /// List key names and tags — never prints values, in any mode
     Ls {
@@ -153,7 +159,7 @@ fn main() {
     }
     let code = match &cli.cmd {
         Cmd::Config { command } => cmd_config(command),
-        Cmd::Get { pattern } => cmd_get(&cli, pattern),
+        Cmd::Get { pattern, value } => cmd_get(&cli, pattern, *value),
         Cmd::Ls { pattern } => cmd_ls(&cli, pattern.as_deref()),
         Cmd::Run {
             selectors,
@@ -278,12 +284,34 @@ const GREEN: &str = "\x1b[0;32m";
 const YELLOW: &str = "\x1b[1;33m";
 const RESET: &str = "\x1b[0m";
 
-fn cmd_get(cli: &Cli, pattern: &str) -> i32 {
+fn cmd_get(cli: &Cli, pattern: &str, value_only: bool) -> i32 {
+    // Refuse before the store is even read: no value may reach an agent's context.
+    if value_only && aimode::agent_mode() {
+        return fail(2, "--value is not allowed in agent mode");
+    }
     let (f, _) = match load_scope(cli) {
         Ok(v) => v,
         Err((c, m)) => return fail(c, &m),
     };
-    let matches = f.search(pattern);
+    if value_only {
+        return match f.select(pattern) {
+            Ok((_, e)) => {
+                println!("{}", e.value);
+                0
+            }
+            Err(err) => fail(2, &select_error_message(&err)),
+        };
+    }
+    // A KEY@tag selector resolves to exactly one entry, like `run` and `copy`;
+    // a plain pattern keeps the substring search.
+    let matches = if pattern.contains('@') {
+        match f.select(pattern) {
+            Ok(found) => vec![found],
+            Err(err) => return fail(2, &select_error_message(&err)),
+        }
+    } else {
+        f.search(pattern)
+    };
     if matches.is_empty() {
         return fail(
             1,

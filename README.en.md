@@ -31,7 +31,7 @@ There is no shortage of env and secret tools, but few keep the value out of the 
 
 ## How it works
 
-`get` finds a key; `run` uses one. You cannot pull a value out with command substitution like `mytool --key "$(agents-env get KEY)"`. `$(...)` brings the value onto the shell command line, which is the agent's context, so in agent mode `get` returns the key name and length rather than the value. The value is delivered straight to the child process by `run`.
+`get` finds a key; `run` uses one. You cannot pull a value out with command substitution like `mytool --key "$(agents-env get KEY)"`. `$(...)` brings the value onto the shell command line, which is the agent's context, so in agent mode `get` returns the key name and length rather than the value. The value is delivered straight to the child process by `run`. A human-run shell wrapper can take just the value with `get --value KEY@tag`; in agent mode that option is refused in every combination and never prints a value.
 
 Masking only touches the output stream (child → caller); it never alters the input the program receives. The program runs with the real value, and that value is hidden only when it comes back out.
 
@@ -39,7 +39,8 @@ Masking only touches the output stream (child → caller); it never alters the i
 
 | Command | Description |
 |---|---|
-| `get <pattern>` | Look up keys (substring match). Humans get `KEY=value`; agents get `KEY [set, N chars] # tag` only. |
+| `get <pattern>` | Look up keys (substring match). Humans get `KEY=value`; agents get `KEY [set, N chars] # tag` only. A `KEY@tag` pattern picks exactly one entry with the same rule as `run`/`copy`. |
+| `get --value <KEY[@tag]>` | Print only the value of the single matching entry (humans only), so a shell wrapper can do `k=$(agents-env get --value KEY@tag)`. Refused with exit code 2 in agent mode. |
 | `ls [pattern]` | Key names and tags. Never prints values, in any mode. |
 | `run <KEY[@tag]…> -- <cmd>` | Inject into the child env, mask its output, substitute `{{KEY}}` in argv. `--all` injects the whole scope. `--pty` and `--idle-flush`: see [Running terminal programs](#running-terminal-programs). |
 | `set <KEY> <VALUE> --to <file>` | Write a non-secret value to a local file. Warns if it looks like a credential. |
