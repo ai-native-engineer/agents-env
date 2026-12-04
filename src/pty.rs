@@ -63,7 +63,11 @@ impl RawMode {
 
 impl Drop for RawMode {
     fn drop(&mut self) {
-        unsafe { libc::tcsetattr(0, libc::TCSADRAIN, &self.saved) };
+        // TCSANOW, not TCSADRAIN: draining waits for the terminal to consume
+        // all queued output, which never finishes if the terminal stopped
+        // reading. Output is already processed when written, so the mode
+        // change does not need to wait for it.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &self.saved) };
     }
 }
 

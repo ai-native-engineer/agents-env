@@ -1077,6 +1077,37 @@ fn run_pty_restores_the_terminal_mode_on_exit() {
     assert_eq!(lflag(&term), before, "terminal mode was not restored");
 }
 
+#[cfg(unix)]
+#[test]
+fn run_pty_exits_even_when_the_terminal_stops_reading() {
+    use pty_support::Terminal;
+    use std::time::{Duration, Instant};
+    let sb = Sandbox::new();
+    let mut term = Terminal::open(24, 80);
+    let mut child = term.spawn(&mut pty_run(
+        &sb,
+        false,
+        &["--pty"],
+        "echo READY; sleep 0.5; echo LATE",
+    ));
+    let ready = term.read_until(Duration::from_secs(10), |o| o.contains("READY"));
+    assert!(ready.contains("READY"), "{ready:?}");
+    // From here on nobody reads the terminal, like a frozen terminal window.
+    // Restoring the terminal mode must not wait for output to be consumed.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            child.kill().ok();
+            panic!("agents-env hung restoring the terminal mode");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success());
+}
+
 #[test]
 fn run_pty_falls_back_to_pipes_without_a_terminal() {
     let sb = Sandbox::new();
