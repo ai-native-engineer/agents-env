@@ -41,7 +41,7 @@ Masking only touches the output stream (child → caller); it never alters the i
 |---|---|
 | `get <pattern>` | Look up keys (substring match). Humans get `KEY=value`; agents get `KEY [set, N chars] # tag` only. |
 | `ls [pattern]` | Key names and tags. Never prints values, in any mode. |
-| `run <KEY[@tag]…> -- <cmd>` | Inject into the child env, mask its output, substitute `{{KEY}}` in argv. `--all` injects the whole scope. |
+| `run <KEY[@tag]…> -- <cmd>` | Inject into the child env, mask its output, substitute `{{KEY}}` in argv. `--all` injects the whole scope. `--pty` and `--idle-flush`: see [Running terminal programs](#running-terminal-programs). |
 | `set <KEY> <VALUE> --to <file>` | Write a non-secret value to a local file. Warns if it looks like a credential. |
 | `copy <KEY[@tag]…> --to <file>` | Copy secrets from the global store into a local file; values are not printed. `--as NEWKEY` renames. |
 | `generate <KEY>` | Add a new random key to the configured global store; refuse existing names and never print the value, even in human mode. |
@@ -113,7 +113,17 @@ agents-env -f .env.production get DATABASE
 agents-env copy NOTION_API_KEY@demodev --to .env.local
 ```
 
-## Generate without seeing the value
+## Running terminal programs
+
+To mask output, `run` replaces the child's stdout/stderr with pipes. A program that needs a terminal (a TUI, a pager) sees the pipe, concludes it is not on a terminal, and gives up interactive behaviour or cannot learn the window size. Masking also holds back a trailing byte that could begin a secret (for example the `m` of the colour reset `ESC[0m`) until more output arrives, and a screen frame ends in exactly such terminators, so a TUI can stall or tear.
+
+```sh
+agents-env run --pty --idle-flush 50 OPENROUTER_API_KEY@work -- claude
+```
+
+- `--pty`: when both stdin and stdout are terminals, the child gets a fresh pty as stdin/stdout/stderr and as its controlling terminal. It sees a real terminal, window-size changes reach it, and keystrokes (including Ctrl-C) go to it. Output passes through the same masking stream; stdout and stderr merge into one stream, as on a terminal, and output written to `/dev/tty` is masked too. The terminal mode is restored on exit. Without a terminal it falls back to the pipe mode. It works in agent mode too, with masking just as strict.
+- `--idle-flush <MS>`: after MS milliseconds without output, release the held-back tail. A complete secret is still masked. A secret printed in pieces separated by a pause longer than MS can leak its first piece, which weakens the boundary guarantee, so like `--no-mask` it is **refused in agent mode**. It also works in pipe mode.
+
 
 ```sh
 agents-env generate SERVICE_API_KEY
@@ -193,6 +203,7 @@ MY_AGENT_MODE=1 agents-env get TAVILY
 ```
 
 - **Detection is a signal, not a barrier.** Mode is decided from env markers and nearby parent CLI names, so an agent can reach human mode by hiding both. The intended threat is an honest agent that should not accidentally log a secret. Direct store access by a malicious agent is for the deny rules to stop, not this tool.
+- **`--idle-flush` weakens the boundary guarantee.** A secret printed in pieces across a pause longer than the chosen time may leak its first piece. It is allowed only in human mode; the strict hold-back of agent mode is unchanged.
 - **`{{KEY}}` is visible to a same-user `ps`.** The value lands in the child's argv, where another process of the same user can read it. On a shared machine, use env injection instead of `{{KEY}}` for sensitive values.
 - **Concurrent editing boundary.** `generate` and `edit` share a lock. External editors do not follow it, so do not edit the store directly during generation. Generation uses directory-relative `openat`/`renameat` and rechecks changes before publishing, but is not a sandbox against malicious same-user mutation. Existing `set`/`copy` retain the parent-directory-swap race limit.
 - **Line endings.** `generate` preserves existing bytes. Existing `set`/`copy` round-trips preserve comments, order and spacing, but rewrite CRLF as LF and add a trailing newline.
