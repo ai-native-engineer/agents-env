@@ -220,8 +220,9 @@ impl Session {
                 &mut master_fd,
                 &mut slave_fd,
                 std::ptr::null_mut(),
-                &mut term,
-                &mut size_for_pty,
+                // Raw pointers: macOS declares these `*mut`, Linux `*const`.
+                &raw mut term,
+                &raw mut size_for_pty,
             )
         };
         if opened != 0 {
