@@ -6,6 +6,7 @@ mod config;
 mod generate;
 mod guard;
 mod mask;
+mod pty;
 mod store;
 
 use clap::{Parser, Subcommand};
@@ -90,6 +91,22 @@ enum Cmd {
         /// Disable output masking (refused in agent mode)
         #[arg(long)]
         no_mask: bool,
+        /// Give the child a real terminal (pty) when this one is a terminal,
+        /// so TUIs work and window-size changes reach them. Output stays
+        /// masked; stdout and stderr merge into one stream. Without a terminal
+        /// on stdin and stdout the normal pipe mode is used.
+        #[arg(long)]
+        pty: bool,
+        /// Release output held back for secret-prefix matching after MS
+        /// milliseconds of silence, so terminal control sequences are not
+        /// stalled. Weakens masking of a secret split across a pause longer
+        /// than MS (refused in agent mode, like --no-mask).
+        #[arg(
+            long,
+            value_name = "MS",
+            value_parser = clap::value_parser!(u64).range(1..=60000)
+        )]
+        idle_flush: Option<u64>,
         /// Command to execute, after `--`. `{{KEY}}` in arguments is replaced
         /// with the injected value at exec time.
         #[arg(last = true, required = true, value_name = "COMMAND")]
@@ -148,8 +165,20 @@ fn main() {
             selectors,
             all,
             no_mask,
+            pty,
+            idle_flush,
             command,
-        } => cmd_run(&cli, selectors, *all, *no_mask, command),
+        } => cmd_run(
+            &cli,
+            selectors,
+            *all,
+            *no_mask,
+            mask::Options {
+                pty: *pty,
+                idle_flush: idle_flush.map(std::time::Duration::from_millis),
+            },
+            command,
+        ),
         Cmd::Set { key, value, to } => cmd_set(key, value, to),
         Cmd::Copy {
             selectors,
@@ -366,9 +395,21 @@ fn cmd_ls(cli: &Cli, pattern: Option<&str>) -> i32 {
 
 // ---------------------------------------------------------------- run
 
-fn cmd_run(cli: &Cli, selectors: &[String], all: bool, no_mask: bool, command: &[String]) -> i32 {
+fn cmd_run(
+    cli: &Cli,
+    selectors: &[String],
+    all: bool,
+    no_mask: bool,
+    options: mask::Options,
+    command: &[String],
+) -> i32 {
     if no_mask && aimode::agent_mode() {
         return fail(2, "--no-mask is not allowed in agent mode");
+    }
+    // Releasing held-back bytes early trades the boundary guarantee for
+    // responsiveness. Like --no-mask, only a human may make that trade.
+    if options.idle_flush.is_some() && aimode::agent_mode() {
+        return fail(2, "--idle-flush is not allowed in agent mode");
     }
     if command.is_empty() {
         return fail(
@@ -443,7 +484,7 @@ fn cmd_run(cli: &Cli, selectors: &[String], all: bool, no_mask: bool, command: &
         mask_values.retain(|(_, v)| seen.insert(v.clone()));
     }
 
-    mask::run(&inject, command, &mask_values, !no_mask)
+    mask::run(&inject, command, &mask_values, !no_mask, options)
 }
 
 fn select_error_message(err: &SelectError) -> String {

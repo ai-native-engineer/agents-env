@@ -10,9 +10,14 @@
 use aho_corasick::{AhoCorasick, MatchKind};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread;
+use std::time::Duration;
+
+use crate::pty;
 
 /// Substitute `{{KEY}}` placeholders in argv with injected values.
 pub fn substitute_argv(argv: &[String], inject: &[(String, String)]) -> Vec<String> {
@@ -145,6 +150,8 @@ impl PrefixAutomaton {
 /// Stream `rdr` to `wtr`, masking every match with leftmost-longest semantics.
 /// Only a suffix that could grow into a secret is held back; settled output is
 /// flushed before reading again, so interactive prompts reach the caller.
+/// A reader may return `ErrorKind::TimedOut` to say "the stream went idle";
+/// the held-back tail is then released (the opt-in `--idle-flush`).
 fn stream_mask<R: Read, W: Write>(
     mut rdr: R,
     mut wtr: W,
@@ -158,6 +165,19 @@ fn stream_mask<R: Read, W: Write>(
     loop {
         let n = match rdr.read(&mut chunk) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            // The reader saw no output for the idle window the caller opted
+            // into: release the held-back tail instead of waiting for bytes
+            // that may never come. Complete matches inside it are still masked.
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                if !buf.is_empty() {
+                    let len = buf.len();
+                    mask_region(&buf, len, ac, repls, &mut wtr)?;
+                    buf.clear();
+                    state = 0;
+                    wtr.flush()?;
+                }
+                continue;
+            }
             result => result?,
         };
         if n == 0 {
@@ -211,6 +231,16 @@ fn mask_region<W: Write>(
     Ok(pos)
 }
 
+/// Opt-in behaviour of [`run`]. The default is the plain masked-pipe path.
+#[derive(Clone, Copy, Default)]
+pub struct Options {
+    /// Give the child a pty when the caller is a terminal (`run --pty`).
+    pub pty: bool,
+    /// Release the held-back tail after this much output silence
+    /// (`run --idle-flush`). Weakens the boundary guarantee; humans only.
+    pub idle_flush: Option<Duration>,
+}
+
 /// Run `argv` with `inject` added to its environment. When `mask` is true the
 /// child's stdout/stderr are filtered so that any value in `mask_values`
 /// (key, value) appears as `[masked:KEY]`.
@@ -220,6 +250,7 @@ pub fn run(
     argv: &[String],
     mask_values: &[(String, String)],
     mask: bool,
+    options: Options,
 ) -> i32 {
     let argv = substitute_argv(argv, inject);
     let mut cmd = Command::new(&argv[0]);
@@ -264,15 +295,6 @@ pub fn run(
         };
     }
 
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(_) => {
-            eprintln!("agents-env: failed to run command");
-            return 127;
-        }
-    };
-
     let patterns: Vec<&[u8]> = mask_values.iter().map(|(_, v)| v.as_bytes()).collect();
     let replacements: Arc<Vec<Vec<u8>>> = Arc::new(
         mask_values
@@ -288,16 +310,51 @@ pub fn run(
             .expect("failed to build masking automaton"),
     );
 
+    // `--pty` only applies when the caller is itself a terminal; otherwise
+    // there is nothing to attach to and the pipe path below is used.
+    if options.pty && pty::caller_is_terminal() {
+        return run_on_pty(cmd, &ac, &replacements, &prefixes, options.idle_flush);
+    }
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => {
+            eprintln!("agents-env: failed to run command");
+            return 127;
+        }
+    };
+
     let stdout_pipe = child.stdout.take().expect("stdout is piped");
     let stderr_pipe = child.stderr.take().expect("stderr is piped");
     let (ac2, reps2) = (Arc::clone(&ac), Arc::clone(&replacements));
     let prefixes2 = Arc::clone(&prefixes);
 
-    let t_out = thread::spawn(move || {
-        stream_mask(stdout_pipe, io::stdout(), &ac, &replacements, &prefixes)
-    });
+    // Without `--idle-flush` the pipes are read directly, exactly as before.
+    let (out_reader, err_reader): (Box<dyn Read + Send>, Box<dyn Read + Send>) =
+        match options.idle_flush {
+            None => (Box::new(stdout_pipe), Box::new(stderr_pipe)),
+            Some(idle) => {
+                let never_done = Arc::new(AtomicBool::new(false));
+                (
+                    Box::new(pty::PollReader::new(
+                        OwnedFd::from(stdout_pipe),
+                        Some(idle),
+                        Arc::clone(&never_done),
+                    )),
+                    Box::new(pty::PollReader::new(
+                        OwnedFd::from(stderr_pipe),
+                        Some(idle),
+                        never_done,
+                    )),
+                )
+            }
+        };
+
+    let t_out =
+        thread::spawn(move || stream_mask(out_reader, io::stdout(), &ac, &replacements, &prefixes));
     let t_err =
-        thread::spawn(move || stream_mask(stderr_pipe, io::stderr(), &ac2, &reps2, &prefixes2));
+        thread::spawn(move || stream_mask(err_reader, io::stderr(), &ac2, &reps2, &prefixes2));
 
     let stdout_result = t_out.join();
     let stderr_result = t_err.join();
@@ -309,6 +366,56 @@ pub fn run(
             1
         }
         Ok(s) => exit_code(s),
+        Err(_) => {
+            eprintln!("agents-env: wait failed");
+            1
+        }
+    }
+}
+
+/// Run `cmd` on a fresh pty attached to the caller's terminal. The child sees a
+/// real terminal; its merged stdout/stderr goes through the masking stream.
+fn run_on_pty(
+    cmd: Command,
+    ac: &Arc<AhoCorasick>,
+    replacements: &Arc<Vec<Vec<u8>>>,
+    prefixes: &Arc<PrefixAutomaton>,
+    idle_flush: Option<Duration>,
+) -> i32 {
+    let mut session = match pty::Session::start(cmd) {
+        Ok(session) => session,
+        Err(_) => {
+            // The substituted executable and OS error details may contain
+            // secrets, so the wrapper never echoes either.
+            eprintln!("agents-env: failed to run command");
+            return 127;
+        }
+    };
+    let reader = match session.output_reader(idle_flush) {
+        Ok(reader) => reader,
+        Err(_) => {
+            eprintln!("agents-env: failed to run command");
+            return 127;
+        }
+    };
+    let (ac, replacements, prefixes) = (
+        Arc::clone(ac),
+        Arc::clone(replacements),
+        Arc::clone(prefixes),
+    );
+    let output =
+        thread::spawn(move || stream_mask(reader, io::stdout(), &ac, &replacements, &prefixes));
+    let status = session.pump();
+    session.finish_output();
+    let output_failed = !matches!(output.join(), Ok(Ok(())));
+    // Dropping the session restores the caller's terminal mode.
+    drop(session);
+    match status {
+        Ok(_) if output_failed => {
+            eprintln!("agents-env: failed to forward masked command output");
+            1
+        }
+        Ok(status) => exit_code(status),
         Err(_) => {
             eprintln!("agents-env: wait failed");
             1
@@ -624,5 +731,116 @@ mod tests {
         )
         .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "v=[masked:B]!");
+    }
+
+    /// One scripted step of a reader: bytes to deliver, or an idle timeout.
+    enum Step {
+        Data(&'static [u8]),
+        Idle,
+    }
+
+    /// Run `steps` through the masker and return, per step, how many bytes of
+    /// output had been written when that step was next asked for (so the
+    /// output after an `Idle` step shows what the idle release emitted).
+    fn mask_steps(secret: &str, steps: Vec<Step>) -> (Vec<u8>, Vec<usize>) {
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+        use std::rc::Rc;
+
+        #[derive(Default, Clone)]
+        struct Sink(Rc<RefCell<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        struct Scripted {
+            steps: VecDeque<Step>,
+            sink: Sink,
+            seen: Rc<RefCell<Vec<usize>>>,
+        }
+        impl Read for Scripted {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.seen.borrow_mut().push(self.sink.0.borrow().len());
+                match self.steps.pop_front() {
+                    None => Ok(0),
+                    Some(Step::Idle) => Err(io::ErrorKind::TimedOut.into()),
+                    Some(Step::Data(bytes)) => {
+                        buf[..bytes.len()].copy_from_slice(bytes);
+                        Ok(bytes.len())
+                    }
+                }
+            }
+        }
+
+        let patterns: Vec<&[u8]> = vec![secret.as_bytes()];
+        let repls = vec![b"[masked:K]".to_vec()];
+        let prefixes = PrefixAutomaton::new(&patterns);
+        let ac = AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostLongest)
+            .build(&patterns)
+            .unwrap();
+        let sink = Sink::default();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let reader = Scripted {
+            steps: steps.into(),
+            sink: sink.clone(),
+            seen: Rc::clone(&seen),
+        };
+        stream_mask(reader, sink.clone(), &ac, &repls, &prefixes).unwrap();
+        let out = sink.0.borrow().clone();
+        let seen = seen.borrow().clone();
+        (out, seen)
+    }
+
+    #[test]
+    fn without_idle_a_secret_prefix_is_held_until_more_bytes_arrive() {
+        // Default behaviour (no TimedOut ever): the trailing "m" could start a
+        // secret, so it is withheld until the next read decides it.
+        let (_, seen) = mask_steps(
+            "mysecret-value",
+            vec![Step::Data(b"A\x1b[0m"), Step::Data(b"B")],
+        );
+        // Before the second read only "A\x1b[0" was written.
+        assert_eq!(seen[1], 4);
+    }
+
+    #[test]
+    fn idle_timeout_releases_a_held_back_prefix() {
+        let (out, seen) = mask_steps(
+            "mysecret-value",
+            vec![Step::Data(b"A\x1b[0m"), Step::Idle, Step::Data(b"B")],
+        );
+        assert_eq!(out, b"A\x1b[0mB");
+        // After the idle step the held "m" had been written.
+        assert_eq!(seen[2], 5);
+    }
+
+    #[test]
+    fn idle_release_still_masks_a_complete_secret_and_restarts_matching() {
+        let (out, _) = mask_steps(
+            "mysecret-value",
+            vec![
+                Step::Data(b"x=mysecret-value;m"),
+                Step::Idle,
+                Step::Data(b"ysecret-value"),
+            ],
+        );
+        // The complete secret is masked; the released "m" is a lone byte and the
+        // later "ysecret-value" no longer pairs with it.
+        assert_eq!(out, b"x=[masked:K];mysecret-value");
+    }
+
+    #[test]
+    fn idle_with_nothing_held_writes_nothing() {
+        let (out, _) = mask_steps(
+            "mysecret-value",
+            vec![Step::Idle, Step::Idle, Step::Data(b"ok")],
+        );
+        assert_eq!(out, b"ok");
     }
 }

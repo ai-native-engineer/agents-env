@@ -62,6 +62,20 @@ impl Sandbox {
         c
     }
 
+    /// Same clean environment as [`Sandbox::cmd`], for tests that need to hand
+    /// the process a pty or pipes themselves.
+    fn std_cmd(&self, agent: bool) -> std::process::Command {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_agents-env"));
+        c.env_clear();
+        c.current_dir(self.cwd.path());
+        c.env("HOME", self.home.path());
+        c.env("PATH", std::env::var("PATH").unwrap());
+        if agent {
+            c.env("CLAUDECODE", "1");
+        }
+        c
+    }
+
     #[cfg(unix)]
     fn via_agent_cli(&self, name: &str, script: &str) -> std::process::Output {
         use std::os::unix::process::CommandExt;
@@ -813,6 +827,417 @@ fn run_no_mask_allowed_for_humans() {
         .success();
     let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("tvly-aaaa1111bbbb2222"));
+}
+
+// ---------------------------------------------------------------- run --pty / --idle-flush
+
+#[cfg(unix)]
+mod pty_support {
+    //! A minimal terminal emulator for tests: a pty whose slave side is handed
+    //! to `agents-env` as its stdin/stdout/stderr, and whose master side the
+    //! test reads from and types into.
+
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
+
+    pub struct Terminal {
+        pub master: File,
+        pub slave: File,
+    }
+
+    impl Terminal {
+        pub fn open(rows: u16, cols: u16) -> Terminal {
+            let mut size = libc::winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            let (mut master, mut slave) = (-1, -1);
+            let opened = unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &raw mut size,
+                )
+            };
+            assert_eq!(opened, 0, "openpty failed");
+            unsafe {
+                let flags = libc::fcntl(master, libc::F_GETFL);
+                libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            Terminal {
+                master: unsafe { File::from_raw_fd(master) },
+                slave: unsafe { File::from_raw_fd(slave) },
+            }
+        }
+
+        /// Run `command` with this terminal as stdin, stdout and stderr.
+        pub fn spawn(&self, command: &mut Command) -> Child {
+            command
+                .stdin(Stdio::from(self.slave.try_clone().unwrap()))
+                .stdout(Stdio::from(self.slave.try_clone().unwrap()))
+                .stderr(Stdio::from(self.slave.try_clone().unwrap()))
+                .spawn()
+                .unwrap()
+        }
+
+        pub fn resize(&self, rows: u16, cols: u16) {
+            let size = libc::winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            let rc = unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ as _, &size) };
+            assert_eq!(rc, 0);
+        }
+
+        pub fn type_bytes(&mut self, bytes: &[u8]) {
+            self.master.write_all(bytes).unwrap();
+        }
+
+        /// Collect what the program printed until `stop` accepts it or the
+        /// timeout passes.
+        pub fn read_until(&mut self, timeout: Duration, stop: impl Fn(&str) -> bool) -> String {
+            let deadline = Instant::now() + timeout;
+            let mut out = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while Instant::now() < deadline {
+                match self.master.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => out.extend_from_slice(&chunk[..n]),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        sleep(Duration::from_millis(10))
+                    }
+                    Err(_) => break,
+                }
+                if stop(&String::from_utf8_lossy(&out)) {
+                    break;
+                }
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        /// Everything printed until the process exits (then a short drain).
+        pub fn finish(&mut self, child: &mut Child, timeout: Duration) -> (String, ExitStatus) {
+            let deadline = Instant::now() + timeout;
+            let mut out = String::new();
+            loop {
+                out += &self.read_until(Duration::from_millis(50), |_| false);
+                if let Some(status) = child.try_wait().unwrap() {
+                    out += &self.read_until(Duration::from_millis(100), |_| false);
+                    return (out, status);
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "child did not exit; output: {out:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn pty_run(sb: &Sandbox, agent: bool, extra: &[&str], script: &str) -> std::process::Command {
+    let mut command = sb.std_cmd(agent);
+    command
+        .arg("run")
+        .args(extra)
+        .args(["TAVILY_API_KEY", "--", "sh", "-c", script]);
+    command
+}
+
+#[cfg(unix)]
+#[test]
+fn run_pty_gives_the_child_a_terminal_and_masks_every_stream() {
+    use pty_support::Terminal;
+    use std::time::Duration;
+    let sb = Sandbox::new();
+    let mut term = Terminal::open(24, 80);
+    let script = r#"[ -t 0 ] && [ -t 1 ] && [ -t 2 ] && echo TTY_OK
+echo out=$TAVILY_API_KEY
+echo err=$TAVILY_API_KEY >&2
+echo dev=$TAVILY_API_KEY > /dev/tty"#;
+    // Agent mode must still allow --pty, with strict masking.
+    let mut child = term.spawn(&mut pty_run(&sb, true, &["--pty"], script));
+    let (out, status) = term.finish(&mut child, Duration::from_secs(10));
+    assert!(status.success(), "{out:?}");
+    assert!(out.contains("TTY_OK"), "{out:?}");
+    for stream in ["out=", "err=", "dev="] {
+        assert!(
+            out.contains(&format!("{stream}[masked:TAVILY_API_KEY]")),
+            "{stream} not masked: {out:?}"
+        );
+    }
+    assert!(!out.contains("tvly-aaaa1111bbbb2222"), "{out:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_pty_forwards_input_and_the_exit_code() {
+    use pty_support::Terminal;
+    use std::time::Duration;
+    let sb = Sandbox::new();
+    let mut term = Terminal::open(24, 80);
+    let mut child = term.spawn(&mut pty_run(
+        &sb,
+        false,
+        &["--pty"],
+        "echo READY; read x; echo got:$x; exit 7",
+    ));
+    let ready = term.read_until(Duration::from_secs(10), |o| o.contains("READY"));
+    assert!(ready.contains("READY"), "{ready:?}");
+    term.type_bytes(b"hello\r");
+    let (out, status) = term.finish(&mut child, Duration::from_secs(10));
+    assert!(out.contains("got:hello"), "{out:?}");
+    assert_eq!(status.code(), Some(7));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_pty_delivers_ctrl_c_to_the_child_not_the_wrapper() {
+    use pty_support::Terminal;
+    use std::time::Duration;
+    let sb = Sandbox::new();
+    let mut term = Terminal::open(24, 80);
+    let mut child = term.spawn(&mut pty_run(
+        &sb,
+        false,
+        &["--pty"],
+        r#"trap 'echo GOT_INT; exit 4' INT; echo READY; while :; do sleep 0.1; done"#,
+    ));
+    let ready = term.read_until(Duration::from_secs(10), |o| o.contains("READY"));
+    assert!(ready.contains("READY"), "{ready:?}");
+    term.type_bytes(&[0x03]);
+    let (out, status) = term.finish(&mut child, Duration::from_secs(10));
+    assert!(out.contains("GOT_INT"), "{out:?}");
+    assert_eq!(status.code(), Some(4));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_pty_follows_window_size_changes() {
+    use pty_support::Terminal;
+    use std::time::Duration;
+    let sb = Sandbox::new();
+    let mut term = Terminal::open(24, 80);
+    let mut child = term.spawn(&mut pty_run(
+        &sb,
+        false,
+        &["--pty"],
+        "stty size; echo FIRST; sleep 1.2; stty size",
+    ));
+    let first = term.read_until(Duration::from_secs(10), |o| o.contains("FIRST"));
+    assert!(first.contains("24 80"), "{first:?}");
+    term.resize(40, 100);
+    let (rest, status) = term.finish(&mut child, Duration::from_secs(10));
+    assert!(status.success());
+    assert!(rest.contains("40 100"), "resize not delivered: {rest:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_pty_restores_the_terminal_mode_on_exit() {
+    use pty_support::Terminal;
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+    let sb = Sandbox::new();
+    let mut term = Terminal::open(24, 80);
+    let lflag = |term: &Terminal| {
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(term.slave.as_raw_fd(), &mut t) },
+            0
+        );
+        t.c_lflag & (libc::ICANON | libc::ECHO)
+    };
+    let before = lflag(&term);
+    assert_eq!(before, libc::ICANON | libc::ECHO);
+    let mut child = term.spawn(&mut pty_run(
+        &sb,
+        false,
+        &["--pty"],
+        "echo READY; sleep 0.5",
+    ));
+    let ready = term.read_until(Duration::from_secs(10), |o| o.contains("READY"));
+    assert!(ready.contains("READY"), "{ready:?}");
+    assert_eq!(
+        lflag(&term),
+        0,
+        "terminal should be raw while the child runs"
+    );
+    term.finish(&mut child, Duration::from_secs(10));
+    assert_eq!(lflag(&term), before, "terminal mode was not restored");
+}
+
+#[test]
+fn run_pty_falls_back_to_pipes_without_a_terminal() {
+    let sb = Sandbox::new();
+    let out = sb
+        .cmd(true)
+        .args([
+            "run",
+            "--pty",
+            "TAVILY_API_KEY",
+            "--",
+            "sh",
+            "-c",
+            "[ -t 1 ] && echo TTY || echo PIPE; echo $TAVILY_API_KEY",
+        ])
+        .assert()
+        .success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(stdout.contains("PIPE"), "{stdout:?}");
+    assert!(stdout.contains("[masked:TAVILY_API_KEY]"), "{stdout:?}");
+    assert!(!stdout.contains("tvly-aaaa1111bbbb2222"));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_pty_masks_a_secret_split_across_a_pause_without_idle_flush() {
+    use pty_support::Terminal;
+    use std::time::Duration;
+    let sb = Sandbox::new();
+    let mut term = Terminal::open(24, 80);
+    let mut child = term.spawn(&mut pty_run(
+        &sb,
+        true,
+        &["--pty"],
+        r#"printf 'tvly-aaaa'; sleep 0.6; printf '1111bbbb2222\n'"#,
+    ));
+    let (out, status) = term.finish(&mut child, Duration::from_secs(10));
+    assert!(status.success());
+    assert!(out.contains("[masked:TAVILY_API_KEY]"), "{out:?}");
+    assert!(!out.contains("tvly"), "fragment leaked: {out:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_idle_flush_releases_a_held_back_tail_for_humans_only_when_asked() {
+    use pty_support::Terminal;
+    use std::time::Duration;
+    // "plain-t": the trailing "t" begins the stored value `tvly-...`, so the
+    // masker holds it back until more output decides what it is.
+    let script = "printf 'plain-t'; sleep 1.5; echo END";
+    for (flags, expect_tail) in [
+        (vec!["--pty"], false),
+        (vec!["--pty", "--idle-flush", "80"], true),
+    ] {
+        let sb = Sandbox::new();
+        let mut term = Terminal::open(24, 80);
+        let mut child = term.spawn(&mut pty_run(&sb, false, &flags, script));
+        let early = term.read_until(Duration::from_millis(900), |o| o.contains("plain-t"));
+        assert!(early.contains("plain-"), "{flags:?}: {early:?}");
+        assert_eq!(
+            early.contains("plain-t"),
+            expect_tail,
+            "{flags:?}: early output {early:?}"
+        );
+        let (rest, status) = term.finish(&mut child, Duration::from_secs(10));
+        assert!(status.success());
+        assert!((early + &rest).contains("plain-tEND"), "{flags:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_idle_flush_also_works_on_pipes() {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    let sb = Sandbox::new();
+    let mut command = pty_run(
+        &sb,
+        false,
+        &["--idle-flush", "80"],
+        "printf 'plain-t'; sleep 1.5; echo END",
+    );
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut byte = [0u8; 1];
+        while let Ok(1) = stdout.read(&mut byte) {
+            if sender.send((Instant::now(), byte[0])).is_err() {
+                break;
+            }
+        }
+    });
+    let started = Instant::now();
+    let mut seen = Vec::new();
+    while let Ok((at, byte)) = receiver.recv_timeout(Duration::from_millis(900)) {
+        if at.duration_since(started) > Duration::from_millis(900) {
+            break;
+        }
+        seen.push(byte);
+    }
+    assert_eq!(String::from_utf8_lossy(&seen), "plain-t");
+    child.kill().ok();
+    child.wait().ok();
+}
+
+#[test]
+fn builtin_agent_markers_refuse_idle_flush() {
+    for marker in AI_MARKERS {
+        let sb = Sandbox::new();
+        let out = sb
+            .cmd(false)
+            .env(marker, "1")
+            .args(["run", "--idle-flush", "50", "TAVILY_API_KEY", "--", "true"])
+            .assert()
+            .code(2);
+        let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+        assert!(
+            stderr.contains("--idle-flush is not allowed in agent mode"),
+            "marker={marker}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_cli_ancestors_and_forced_agent_mode_refuse_idle_flush() {
+    for name in AI_CLI_NAMES {
+        let sb = Sandbox::new();
+        let output = sb.via_agent_cli(
+            name,
+            "\"$1\" run --idle-flush 50 TAVILY_API_KEY -- true; status=$?; exit $status",
+        );
+        assert_eq!(output.status.code(), Some(2), "name={name}");
+    }
+    let sb = Sandbox::new();
+    fs::write(
+        sb.home.path().join(".config/agents-env/config"),
+        "agent_mode=always\n",
+    )
+    .unwrap();
+    sb.cmd(false)
+        .args(["run", "--idle-flush", "50", "TAVILY_API_KEY", "--", "true"])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn idle_flush_rejects_zero_and_absurd_values() {
+    let sb = Sandbox::new();
+    for value in ["0", "60001", "abc"] {
+        sb.cmd(false)
+            .args(["run", "--idle-flush", value, "TAVILY_API_KEY", "--", "true"])
+            .assert()
+            .code(2);
+    }
 }
 
 // ---------------------------------------------------------------- copy / set
