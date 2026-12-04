@@ -35,11 +35,14 @@ agents-env run TAVILY_API_KEY@work -- curl -H "Authorization: Bearer {{TAVILY_AP
 
 마스킹은 출력 스트림(자식 → 호출자)만 처리하고 프로그램이 받는 입력은 바꾸지 않는다. 따라서 프로그램은 실제 값으로 정상 동작하며, 그 값이 출력으로 되돌아올 때만 가려진다.
 
+사람이 직접 쓰는 셸 래퍼는 `get --value KEY@tag`로 값만 받을 수 있다. 에이전트 모드에서는 이 옵션이 어떤 조합에서도 값을 출력하지 않고 거부된다.
+
 ## 사용법
 
 | 명령 | 설명 |
 |---|---|
-| `get <pattern>` | 키 조회(부분 일치). 사람에게는 `KEY=value`, 에이전트에게는 `KEY [set, N chars] # tag`만 출력. |
+| `get <pattern>` | 키 조회(부분 일치). 사람에게는 `KEY=value`, 에이전트에게는 `KEY [set, N chars] # tag`만 출력. `KEY@tag`를 주면 `run`/`copy`와 같은 규칙으로 한 항목만 고른다. |
+| `get --value <KEY[@tag]>` | 유일하게 일치한 항목의 값만 출력(사람 전용). 셸 래퍼가 `k=$(agents-env get --value KEY@tag)`로 받을 때 쓴다. 에이전트 모드에서는 종료 코드 2로 거부. |
 | `ls [pattern]` | 키 이름과 태그. 어떤 모드에서도 값은 출력하지 않음. |
 | `run <KEY[@tag]…> -- <cmd>` | 자식 env에 주입, 출력 마스킹, argv의 `{{KEY}}` 치환. `--all`은 스코프 전체 주입. |
 | `set <KEY> <VALUE> --to <file>` | 로컬 파일에 비밀이 아닌 값 기록. 크리덴셜 형태면 경고. |

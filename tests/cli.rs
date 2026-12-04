@@ -163,6 +163,165 @@ fn ls_never_prints_values() {
     }
 }
 
+// ---------------------------------------------------------------- get selector / --value
+
+const WORK_KEY: &str = "gem-work-ABC67890";
+const PERSONAL_KEY: &str = "gem-personal-XYZ12345";
+
+#[test]
+fn get_selector_with_tag_picks_one_entry_for_humans() {
+    let sb = Sandbox::new();
+    let out = sb
+        .cmd(false)
+        .args(["get", "GEMINI_API_KEY@work"])
+        .assert()
+        .success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(stdout.contains(WORK_KEY));
+    assert!(!stdout.contains(PERSONAL_KEY));
+}
+
+#[test]
+fn get_selector_never_prints_values_in_agent_mode() {
+    for marker in AI_MARKERS {
+        let sb = Sandbox::new();
+        let out = sb
+            .cmd(false)
+            .env(marker, "1")
+            .args(["get", "GEMINI_API_KEY@work"])
+            .assert()
+            .success();
+        let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+        assert!(!stdout.contains(WORK_KEY), "marker={marker}");
+        assert!(!stdout.contains(PERSONAL_KEY), "marker={marker}");
+        assert!(stdout.contains("GEMINI_API_KEY"), "marker={marker}");
+        assert!(stdout.contains("[set, 17 chars]"), "marker={marker}");
+    }
+}
+
+#[test]
+fn get_selector_without_unique_match_fails_without_values() {
+    let sb = Sandbox::new();
+    for (selector, needle) in [
+        ("GEMINI_API_KEY@nobody", "no entry matches"),
+        ("NOPE_KEY@work", "no entry matches"),
+        ("GEMINI_API_KEY@", "pick one with KEY@tag"),
+    ] {
+        let out = sb.cmd(false).args(["get", selector]).assert().code(2);
+        let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+        let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+        assert!(stdout.is_empty(), "selector={selector}");
+        assert!(stderr.contains(needle), "selector={selector}: {stderr}");
+        for secret in [WORK_KEY, PERSONAL_KEY] {
+            assert!(!stderr.contains(secret), "selector={selector}");
+        }
+    }
+}
+
+#[test]
+fn get_plain_pattern_keeps_substring_search() {
+    let sb = Sandbox::new();
+    let out = sb.cmd(false).args(["get", "gemini"]).assert().success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(stdout.contains(WORK_KEY));
+    assert!(stdout.contains(PERSONAL_KEY));
+}
+
+#[test]
+fn get_value_prints_only_the_value_for_humans() {
+    let sb = Sandbox::new();
+    let out = sb
+        .cmd(false)
+        .args(["get", "--value", "GEMINI_API_KEY@work"])
+        .assert()
+        .success();
+    assert_eq!(out.get_output().stdout, format!("{WORK_KEY}\n").as_bytes());
+
+    let out = sb
+        .cmd(false)
+        .args(["get", "--value", "TAVILY_API_KEY"])
+        .assert()
+        .success();
+    assert_eq!(
+        out.get_output().stdout,
+        b"tvly-aaaa1111bbbb2222\n".as_slice()
+    );
+}
+
+#[test]
+fn get_value_requires_exactly_one_exact_key() {
+    let sb = Sandbox::new();
+    // Ambiguous duplicate: candidate tags are listed, never values.
+    let out = sb
+        .cmd(false)
+        .args(["get", "--value", "GEMINI_API_KEY"])
+        .assert()
+        .code(2);
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("pick one with KEY@tag"));
+    assert!(!stderr.contains(WORK_KEY) && !stderr.contains(PERSONAL_KEY));
+    // A substring is not an exact key: --value never guesses.
+    let out = sb
+        .cmd(false)
+        .args(["get", "--value", "tavily"])
+        .assert()
+        .code(2);
+    assert!(out.get_output().stdout.is_empty());
+}
+
+#[test]
+fn get_value_is_refused_for_every_agent_marker() {
+    for marker in AI_MARKERS {
+        for selector in ["TAVILY_API_KEY", "GEMINI_API_KEY@work", "GEMINI_API_KEY"] {
+            let sb = Sandbox::new();
+            let out = sb
+                .cmd(false)
+                .env(marker, "1")
+                .args(["get", "--value", selector])
+                .assert()
+                .code(2);
+            let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+            let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+            assert!(stdout.is_empty(), "marker={marker} selector={selector}");
+            assert!(stderr.contains("--value is not allowed in agent mode"));
+            for secret in [WORK_KEY, PERSONAL_KEY, "tvly-aaaa1111bbbb2222"] {
+                assert!(!stdout.contains(secret) && !stderr.contains(secret));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn get_value_is_refused_under_agent_cli_ancestors() {
+    for name in AI_CLI_NAMES {
+        let sb = Sandbox::new();
+        let output = sb.via_agent_cli(
+            name,
+            "\"$1\" get --value GEMINI_API_KEY@work; status=$?; exit $status",
+        );
+        assert_eq!(output.status.code(), Some(2), "name={name}");
+        assert!(output.stdout.is_empty(), "name={name}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("--value is not allowed"), "name={name}");
+    }
+}
+
+#[test]
+fn get_value_is_refused_when_config_forces_agent_mode() {
+    let sb = Sandbox::new();
+    let config = sb.home.path().join(".config/agents-env/config");
+    fs::write(&config, "agent_mode=always\n").unwrap();
+    let out = sb
+        .cmd(false)
+        .args(["get", "--value", "TAVILY_API_KEY"])
+        .assert()
+        .code(2);
+    assert!(out.get_output().stdout.is_empty());
+}
+
 // ---------------------------------------------------------------- run
 
 #[test]

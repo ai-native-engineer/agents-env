@@ -97,6 +97,8 @@ The wrong instinct is `mytool --key "$(agents-env get KEY)"`. That is broken on
 purpose — command substitution routes the value through the shell line into your
 context, so `get` returns only metadata in agent mode (key name + length), never
 the value. To actually use a secret, let `run` carry it into the child instead.
+`get --value` (humans only) prints just a value for shell wrappers; it is refused
+in agent mode, so never reach for it.
 
 Masking only rewrites the **output** stream (child → you); it never touches the
 **input** the program receives. So the program gets the real value and works
@@ -108,6 +110,7 @@ Discover keys (values stay hidden):
 ```
 agents-env ls tavily            # key names + account tags only
 agents-env get gemini           # same, with [set, N chars] metadata
+agents-env get GEMINI_API_KEY@work   # one entry when a key has several accounts
 ```
 
 Pass a secret to a command — two shapes:
